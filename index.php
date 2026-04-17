@@ -33,9 +33,25 @@ function find_binary($name) {
 $ffmpeg_path = find_binary('ffmpeg');
 $ytdlp_path = find_binary('yt-dlp');
 
+// Setup Cache Directory for Replayability
+$cache_dir = __DIR__ . '/cache';
+if (!is_dir($cache_dir)) {
+    @mkdir($cache_dir, 0755, true);
+}
+
 // 2. --- TELEMETRY ENDPOINT ---
 if (isset($_GET['ajax_status'])) {
     header('Content-Type: application/json');
+    
+    // Check if the file is already fully cached
+    if (!empty($_GET['check_cache']) && !empty($_GET['res'])) {
+        $hash = md5($_GET['check_cache'] . $_GET['res']);
+        if (file_exists("$cache_dir/$hash.done")) {
+            echo json_encode(['state' => 'cached', 'speed' => 'MAX', 'fps' => '--', 'bitrate' => '--', 'time' => 'Cached']);
+            exit;
+        }
+    }
+    
     $log_file = 'ffmpeg_error.log';
     if (!file_exists($log_file)) { echo json_encode(['status' => 'Waiting...']); exit; }
 
@@ -64,12 +80,25 @@ if (isset($_GET['stream']) && !empty($_GET['stream'])) {
     }
 
     $input_url = filter_var($_GET['stream'], FILTER_SANITIZE_URL);
-    if (file_exists('ffmpeg_error.log')) unlink('ffmpeg_error.log');
+    $res = $_GET['res'] ?? '1080';
+    
+    // Cache Identification
+    $hash = md5($input_url . $res);
+    $cache_file = "$cache_dir/$hash.mp4";
+    $done_file = "$cache_dir/$hash.done";
+    $lock_file = "$cache_dir/$hash.lock";
+
+    // If fully cached, redirect to static file to allow perfect native Replaying & Seeking
+    if (file_exists($done_file) && file_exists($cache_file)) {
+        header("Location: cache/$hash.mp4");
+        exit;
+    }
+
+    if (file_exists('ffmpeg_error.log')) @unlink('ffmpeg_error.log');
 
     $safe_url = escapeshellarg($input_url);
 
     // Resolution & High-Bitrate Logic
-    $res = $_GET['res'] ?? '1080';
     switch ($res) {
         case '360': $fmt = "bestvideo[height<=360]+bestaudio/best[height<=360]/best"; $bit = "-b:v 1500k -maxrate 1500k -bufsize 3000k"; break;
         case '720': $fmt = "bestvideo[height<=720]+bestaudio/best[height<=720]/best"; $bit = "-b:v 3500k -maxrate 3500k -bufsize 7000k"; break;
@@ -92,13 +121,50 @@ if (isset($_GET['stream']) && !empty($_GET['stream'])) {
 
     $ffmpeg_cmd = "{$ffmpeg_path} {$inputs} -c:v libx264 -preset ultrafast {$bit} -c:a aac -f mp4 -movflags frag_keyframe+empty_moov+default_base_moof pipe:1 2>ffmpeg_error.log";
 
+    // Setup caching stream output
+    $is_caching = false;
+    $out_file = null;
+    
+    if (is_dir($cache_dir) && is_writable($cache_dir) && !file_exists($lock_file)) {
+        @file_put_contents($lock_file, time());
+        $is_caching = true;
+        $out_file = @fopen($cache_file, 'w');
+    }
+
     while (ob_get_level()) ob_end_clean();
     header("Content-Type: video/mp4");
     header("X-Accel-Buffering: no"); 
     header("Connection: keep-alive");
 
     $fp = popen($ffmpeg_cmd, "r");
-    while (!feof($fp)) { echo fread($fp, 8192); flush(); if (connection_aborted()) break; }
+    $aborted = false;
+    
+    while (!feof($fp)) { 
+        $chunk = fread($fp, 8192); 
+        echo $chunk; 
+        
+        if ($is_caching && $out_file) {
+            @fwrite($out_file, $chunk);
+        }
+        
+        flush(); 
+        
+        if (connection_aborted()) { 
+            $aborted = true;
+            break; 
+        } 
+    }
+    
+    if ($is_caching) {
+        if ($out_file) fclose($out_file);
+        if (!$aborted) {
+            @file_put_contents($done_file, "1"); // Mark complete
+        } else {
+            @unlink($cache_file); // Remove broken partial file if disconnected early
+        }
+        @unlink($lock_file);
+    }
+    
     pclose($fp);
     exit;
 }
@@ -167,27 +233,42 @@ if (isset($_GET['stream']) && !empty($_GET['stream'])) {
     </div>
     <script>
         const status = document.getElementById('msg');
-        const poll = setInterval(() => {
-            fetch('index.php?ajax_status=1').then(r => r.json()).then(d => {
-                if (d.speed) {
-                    document.getElementById('s').textContent = d.speed;
-                    document.getElementById('f').textContent = d.fps;
-                    document.getElementById('b').textContent = d.bitrate;
-                    document.getElementById('t').textContent = d.time;
-                    const v = parseFloat(d.speed);
-                    document.getElementById('s').className = v >= 1.0 ? 'val speed-fast' : 'val speed-slow';
+        const urlParams = new URLSearchParams(window.location.search);
+        const videoUrl = urlParams.get('url');
+        const videoRes = urlParams.get('res') || '1080';
 
-                    if (d.state === 'completed') {
-                        status.textContent = '✅ Transcoding Finished';
+        if (videoUrl) {
+            const poll = setInterval(() => {
+                fetch(`index.php?ajax_status=1&check_cache=${encodeURIComponent(videoUrl)}&res=${videoRes}`)
+                .then(r => r.json()).then(d => {
+                    if (d.state === 'cached') {
+                        status.textContent = '📦 Playing from Cache (Replayable)';
+                        document.getElementById('s').textContent = d.speed;
+                        document.getElementById('f').textContent = d.fps;
+                        document.getElementById('b').textContent = d.bitrate;
+                        document.getElementById('t').textContent = d.time;
+                        document.getElementById('s').className = 'val speed-fast';
                         clearInterval(poll);
-                    } else if (d.state === 'underload') {
-                        status.textContent = '⚠️ Network Underload...';
-                    } else {
-                        status.textContent = '⚡ Active Transcoding';
+                    } else if (d.speed) {
+                        document.getElementById('s').textContent = d.speed;
+                        document.getElementById('f').textContent = d.fps;
+                        document.getElementById('b').textContent = d.bitrate;
+                        document.getElementById('t').textContent = d.time;
+                        const v = parseFloat(d.speed);
+                        document.getElementById('s').className = v >= 1.0 ? 'val speed-fast' : 'val speed-slow';
+
+                        if (d.state === 'completed') {
+                            status.textContent = '✅ Transcoding Finished & Cached';
+                            clearInterval(poll);
+                        } else if (d.state === 'underload') {
+                            status.textContent = '⚠️ Network Underload...';
+                        } else {
+                            status.textContent = '⚡ Active Transcoding';
+                        }
                     }
-                }
-            }).catch(() => {});
-        }, 1000);
+                }).catch(() => {});
+            }, 1000);
+        }
     </script>
     <?php endif; ?>
 </body>
