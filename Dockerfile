@@ -1,45 +1,50 @@
-# Start from a minimal Debian OS image
-FROM debian:bookworm-slim
+# ---------- Base stage (env-only: full runtime environment) ----------
+FROM debian:bookworm-slim AS env-only
 
-# Prevent interactive prompts during package installation
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Update package lists, install Apache, PHP, ffmpeg, and build dependencies for pip/deno
+# Install Apache, PHP, ffmpeg, Python, curl, unzip
 RUN apt-get update && apt-get install -y \
     apache2 \
     php \
     libapache2-mod-php \
     ffmpeg \
+    python3 \
     python3-pip \
+    python3-venv \
     curl \
     unzip \
+    ca-certificates \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
-# Install yt-dlp via pip (using --break-system-packages to bypass Debian 12's PEP 668 restriction)
-RUN pip3 install --break-system-packages "yt-dlp[default]"
+# Install yt-dlp using a virtual environment (Safer Debian approach)
+RUN python3 -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+RUN pip install --no-cache-dir "yt-dlp[default]"
 
-# Install Deno system-wide
-RUN curl -fsSL https://deno.land/x/install/install.sh | DENO_INSTALL=/usr/local sh
+# Install Deno
+ENV DENO_INSTALL=/usr/local
+RUN curl -fsSL https://deno.land/install.sh | sh
 
-# Suppress the "Could not reliably determine the server's fully qualified domain name" warning
+# Fix Apache warning (Logs remain as actual files in /var/log/apache2/)
 RUN echo "ServerName localhost" >> /etc/apache2/apache2.conf
 
-# Set the working directory
+# Set working directory
 WORKDIR /var/www/html
 
-# Remove Debian's default Apache index.html page
-RUN rm -f /var/www/html/index.html
+# Remove default Apache page and set base permissions
+RUN rm -f /var/www/html/index.html \
+    && chown -R www-data:www-data /var/www/html
 
-# Copy your application files into the container
-COPY index.php /var/www/html/
-
-# Ensure Apache owns the files
-RUN chown -R www-data:www-data /var/www/html/
-
-# Expose port 80
+# Expose port
 EXPOSE 80
 
-# By default, Apache runs in the background. We need it to run in the foreground 
-# so the Docker container doesn't immediately exit.
+# Make env-only runnable
 CMD ["apachectl", "-D", "FOREGROUND"]
+
+# ---------- Full stage (adds your app) ----------
+FROM env-only AS full
+
+# Copy your PHP app with correct permissions
+COPY --chown=www-data:www-data index.php /var/www/html/index.php
